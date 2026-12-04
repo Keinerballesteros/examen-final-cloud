@@ -1,0 +1,84 @@
+name: Destroy Infraestructura AWS
+
+# Solo se ejecuta a mano (pestana Actions -> Run workflow) y pide confirmacion.
+on:
+  workflow_dispatch:
+    inputs:
+      confirmacion:
+        description: 'Escriba DESTRUIR para borrar toda la infraestructura'
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: aws-infra
+  cancel-in-progress: false
+
+env:
+  AWS_REGION: us-east-1
+  # >>> Debe ser EXACTAMENTE el mismo SUFIJO que en deploy.yml <<<
+  SUFIJO: keiner-santiago
+
+jobs:
+  destroy:
+    name: Destroy
+    if: github.ref == 'refs/heads/main' && github.event.inputs.confirmacion == 'DESTRUIR'
+    runs-on: ubuntu-latest
+    environment: produccion
+
+    steps:
+      - name: Configurar credenciales de AWS
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      # Orden INVERSO al despliegue: primero lo que depende de otros stacks
+      - name: Destroy Automation Stack
+        run: |
+          aws cloudformation delete-stack --stack-name "Automation-$SUFIJO"
+          aws cloudformation wait stack-delete-complete --stack-name "Automation-$SUFIJO"
+
+      - name: Destroy ALB-ASG Stack
+        run: |
+          aws cloudformation delete-stack --stack-name "ALB-ASG-$SUFIJO"
+          aws cloudformation wait stack-delete-complete --stack-name "ALB-ASG-$SUFIJO"
+
+      - name: Destroy EC2 Stack
+        run: |
+          aws cloudformation delete-stack --stack-name "EC2-$SUFIJO"
+          aws cloudformation wait stack-delete-complete --stack-name "EC2-$SUFIJO"
+
+      - name: Destroy Security Stack
+        run: |
+          aws cloudformation delete-stack --stack-name "SecurityGroups-$SUFIJO"
+          aws cloudformation wait stack-delete-complete --stack-name "SecurityGroups-$SUFIJO"
+
+      - name: Destroy IAM Stack
+        run: |
+          aws cloudformation delete-stack --stack-name "IAM-$SUFIJO"
+          aws cloudformation wait stack-delete-complete --stack-name "IAM-$SUFIJO"
+
+      # Un bucket con objetos no se puede borrar: primero se vacia
+      - name: Vaciar bucket S3
+        run: |
+          BUCKET=$(aws cloudformation describe-stacks --stack-name "S3-$SUFIJO" \
+            --query "Stacks[0].Outputs[?OutputKey=='BucketName'].OutputValue" --output text 2>/dev/null || true)
+          if [ -n "$BUCKET" ] && [ "$BUCKET" != "None" ]; then
+            aws s3 rm "s3://$BUCKET" --recursive
+          else
+            echo "El stack S3 no existe, nada que vaciar."
+          fi
+
+      - name: Destroy S3 Stack
+        run: |
+          aws cloudformation delete-stack --stack-name "S3-$SUFIJO"
+          aws cloudformation wait stack-delete-complete --stack-name "S3-$SUFIJO"
+
+      - name: Verificar que no quedan stacks
+        run: |
+          aws cloudformation list-stacks \
+            --stack-status-filter CREATE_COMPLETE UPDATE_COMPLETE ROLLBACK_COMPLETE DELETE_FAILED \
+            --query "StackSummaries[?contains(StackName, '$SUFIJO')].[StackName,StackStatus]" --output table
