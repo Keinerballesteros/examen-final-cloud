@@ -1,0 +1,250 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >
+  Stack 5 - Balanceo y Escalabilidad. Application Load Balancer, Target Group,
+  Launch Template (versionado), Auto Scaling Group en 2 AZ y Warm Pool.
+
+Parameters:
+  Sufijo:
+    Type: String
+    Description: Nombre-Apellido del estudiante (ej. keiner-santiago). Maximo ~24 caracteres.
+  VpcId:
+    Type: AWS::EC2::VPC::Id
+  SubnetIds:
+    Type: List<AWS::EC2::Subnet::Id>
+    Description: Minimo 2 subredes publicas en zonas de disponibilidad distintas
+  InstanceType:
+    Type: String
+    Default: t2.micro
+    AllowedValues: [t2.micro, t3.micro, t2.small, t3.small]
+  LatestAmiId:
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64
+  AppVersion:
+    Type: String
+    Default: v1
+    AllowedValues: [v1, v2]
+    Description: >
+      Version de la aplicacion. Al cambiar de v1 a v2, CloudFormation crea
+      la VERSION 2 del Launch Template y el ASG pasa a usarla (Stack 6).
+  MinSize:
+    Type: Number
+    Default: 2
+  MaxSize:
+    Type: Number
+    Default: 4
+  DesiredCapacity:
+    Type: Number
+    Default: 2
+
+Mappings:
+  Versiones:
+    v1:
+      Color: '#2563eb'
+      Titulo: 'Version 1 - Despliegue inicial'
+    v2:
+      Color: '#16a34a'
+      Titulo: 'Version 2 - Actualizada por el Stack de Automatizacion'
+
+Resources:
+  # ---------------------------------------------------------------
+  # LAUNCH TEMPLATE: "molde" con el que el ASG crea cada instancia.
+  # Cada vez que cambia su contenido, AWS crea una NUEVA VERSION.
+  # ---------------------------------------------------------------
+  LaunchTemplate:
+    Type: AWS::EC2::LaunchTemplate
+    Properties:
+      LaunchTemplateName: !Sub 'LT-${Sufijo}'
+      VersionDescription: !Sub 'App ${AppVersion}'
+      LaunchTemplateData:
+        ImageId: !Ref LatestAmiId
+        InstanceType: !Ref InstanceType
+        IamInstanceProfile:
+          Name:
+            Fn::ImportValue: !Sub '${Sufijo}-InstanceProfileName'
+        SecurityGroupIds:
+          - Fn::ImportValue: !Sub '${Sufijo}-ASGInstanceSecurityGroupId'
+        MetadataOptions:
+          HttpTokens: required
+          HttpEndpoint: enabled
+        TagSpecifications:
+          - ResourceType: instance
+            Tags:
+              - Key: Name
+                Value: !Sub 'ASG-Instancia-${Sufijo}'
+              - Key: AppVersion
+                Value: !Ref AppVersion
+        UserData:
+          Fn::Base64: !Sub
+            - |
+              #!/bin/bash
+              BUCKET="${BucketName}"
+              VERSION="${AppVersion}"
+              export AWS_DEFAULT_REGION="${AWS::Region}"
+              DEPLOY_LOG=/var/log/app-deploy.log
+              DEBUG_LOG=/var/log/app-debug.log
+              exec > >(tee -a $DEBUG_LOG) 2>&1
+              set -x
+              log() { echo "[$(date '+%Y-%m-%d %H:%M:%S %Z')] $1" | tee -a $DEPLOY_LOG; }
+
+              TOKEN=$(curl -s -X PUT "http://169.254.169.254/latest/api/token" -H "X-aws-ec2-metadata-token-ttl-seconds: 21600")
+              md() { curl -s -H "X-aws-ec2-metadata-token: $TOKEN" "http://169.254.169.254/latest/meta-data/$1"; }
+              INSTANCE_ID=$(md instance-id)
+              PRIVATE_IP=$(md local-ipv4)
+              AZ=$(md placement/availability-zone)
+              FECHA=$(date '+%Y-%m-%d %H:%M:%S %Z')
+              log "Inicio despliegue ASG - $INSTANCE_ID ($AZ, $PRIVATE_IP) - version $VERSION"
+
+              dnf install -y httpd unzip
+              systemctl enable --now httpd
+
+              for i in 1 2 3 4 5 6 7 8 9 10; do
+                aws s3 cp "s3://$BUCKET/app/app.zip" /tmp/app.zip && break
+                sleep 10
+              done
+              unzip -o /tmp/app.zip -d /var/www/html/
+
+              cat > /var/www/html/status.html <<EOF
+              <!DOCTYPE html>
+              <html lang="es"><head><meta charset="utf-8"><title>Status</title></head>
+              <body style="font-family:sans-serif;border-top:8px solid ${Color}">
+              <h2>${Titulo}</h2>
+              <ul>
+                <li><b>Tipo:</b> Instancia del Auto Scaling Group (detras del ALB)</li>
+                <li><b>Instance ID:</b> $INSTANCE_ID</li>
+                <li><b>Zona:</b> $AZ</li>
+                <li><b>IP privada:</b> $PRIVATE_IP</li>
+                <li><b>Version:</b> $VERSION</li>
+                <li><b>Fecha de despliegue:</b> $FECHA</li>
+              </ul>
+              </body></html>
+              EOF
+              chown -R apache:apache /var/www/html
+              systemctl restart httpd
+              log "Aplicacion publicada (version $VERSION)"
+
+              STAMP=$(date '+%Y%m%d-%H%M%S')
+              aws s3 cp $DEPLOY_LOG "s3://$BUCKET/logs/deploy/asg-$INSTANCE_ID-$STAMP-deploy.log"
+              aws s3 cp $DEBUG_LOG  "s3://$BUCKET/logs/debug/asg-$INSTANCE_ID-$STAMP-debug.log"
+            - BucketName:
+                Fn::ImportValue: !Sub '${Sufijo}-BucketName'
+              Color: !FindInMap [Versiones, !Ref AppVersion, Color]
+              Titulo: !FindInMap [Versiones, !Ref AppVersion, Titulo]
+
+  # ---------------------------------------------------------------
+  # TARGET GROUP: lista de instancias sanas a las que el ALB envia trafico
+  # ---------------------------------------------------------------
+  TargetGroup:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      Name: !Sub 'TG-${Sufijo}'
+      VpcId: !Ref VpcId
+      Protocol: HTTP
+      Port: 80
+      TargetType: instance
+      HealthCheckProtocol: HTTP
+      HealthCheckPath: /status.html
+      HealthCheckIntervalSeconds: 15
+      HealthCheckTimeoutSeconds: 5
+      HealthyThresholdCount: 2
+      UnhealthyThresholdCount: 2
+      Matcher:
+        HttpCode: '200'
+      TargetGroupAttributes:
+        - Key: deregistration_delay.timeout_seconds
+          Value: '30'
+      Tags:
+        - Key: Name
+          Value: !Sub 'TG-${Sufijo}'
+
+  # ---------------------------------------------------------------
+  # APPLICATION LOAD BALANCER (publico, en 2 zonas de disponibilidad)
+  # ---------------------------------------------------------------
+  ApplicationLoadBalancer:
+    Type: AWS::ElasticLoadBalancingV2::LoadBalancer
+    Properties:
+      Name: !Sub 'ALB-${Sufijo}'
+      Type: application
+      Scheme: internet-facing
+      IpAddressType: ipv4
+      Subnets: !Ref SubnetIds
+      SecurityGroups:
+        - Fn::ImportValue: !Sub '${Sufijo}-ALBSecurityGroupId'
+      Tags:
+        - Key: Name
+          Value: !Sub 'ALB-${Sufijo}'
+
+  HTTPListener:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Properties:
+      LoadBalancerArn: !Ref ApplicationLoadBalancer
+      Port: 80
+      Protocol: HTTP
+      DefaultActions:
+        - Type: forward
+          TargetGroupArn: !Ref TargetGroup
+
+  # ---------------------------------------------------------------
+  # AUTO SCALING GROUP: mantiene N instancias sanas en 2 AZ.
+  # Usa SIEMPRE la ultima version del Launch Template.
+  # ---------------------------------------------------------------
+  AutoScalingGroup:
+    Type: AWS::AutoScaling::AutoScalingGroup
+    DependsOn: HTTPListener
+    Properties:
+      AutoScalingGroupName: !Sub 'ASG-${Sufijo}'
+      LaunchTemplate:
+        LaunchTemplateId: !Ref LaunchTemplate
+        Version: !GetAtt LaunchTemplate.LatestVersionNumber
+      MinSize: !Ref MinSize
+      MaxSize: !Ref MaxSize
+      DesiredCapacity: !Ref DesiredCapacity
+      VPCZoneIdentifier: !Ref SubnetIds
+      TargetGroupARNs:
+        - !Ref TargetGroup
+      HealthCheckType: ELB
+      HealthCheckGracePeriod: 180
+      Tags:
+        - Key: Name
+          Value: !Sub 'ASG-Instancia-${Sufijo}'
+          PropagateAtLaunch: true
+
+  # ---------------------------------------------------------------
+  # WARM POOL: instancias pre-inicializadas y DETENIDAS, listas para
+  # entrar en servicio mucho mas rapido cuando el ASG necesita crecer.
+  # ---------------------------------------------------------------
+  WarmPool:
+    Type: AWS::AutoScaling::WarmPool
+    Properties:
+      AutoScalingGroupName: !Ref AutoScalingGroup
+      MinSize: 1
+      PoolState: Stopped
+      InstanceReusePolicy:
+        ReuseOnScaleIn: true
+
+Outputs:
+  ALBDNSName:
+    Description: DNS publico del Application Load Balancer
+    Value: !GetAtt ApplicationLoadBalancer.DNSName
+  ALBURL:
+    Description: URL de la aplicacion balanceada
+    Value: !Sub 'http://${ApplicationLoadBalancer.DNSName}'
+  TargetGroupArn:
+    Description: ARN del Target Group
+    Value: !Ref TargetGroup
+  AutoScalingGroupName:
+    Description: Nombre del Auto Scaling Group
+    Value: !Ref AutoScalingGroup
+    Export:
+      Name: !Sub '${Sufijo}-ASGName'
+  LaunchTemplateId:
+    Description: ID del Launch Template
+    Value: !Ref LaunchTemplate
+  LaunchTemplateVersion:
+    Description: Version del Launch Template en uso por el ASG
+    Value: !GetAtt LaunchTemplate.LatestVersionNumber
+  AppVersion:
+    Description: Version de la aplicacion desplegada
+    Value: !Ref AppVersion
+  WarmPoolState:
+    Description: Estado de las instancias del Warm Pool
+    Value: Stopped
