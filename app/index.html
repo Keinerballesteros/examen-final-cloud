@@ -1,0 +1,47 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>CloudComputing Electiva S.A.</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <header>
+    <h1>CloudComputing Electiva S.A.</h1>
+    <p>Infraestructura como Código con AWS CloudFormation y GitHub Actions</p>
+  </header>
+
+  <main>
+    <section class="card">
+      <h2>Servidor que respondió esta solicitud</h2>
+      <p class="hint">Recargue la página (F5) a través del ALB y verá cómo cambia la instancia.</p>
+      <div id="estado">Cargando información del servidor...</div>
+    </section>
+
+    <section class="card">
+      <h2>Arquitectura</h2>
+      <ul>
+        <li>Amazon S3 privado (app/ y logs/)</li>
+        <li>IAM con mínimo privilegio</li>
+        <li>EC2 con Elastic IP</li>
+        <li>Application Load Balancer + Auto Scaling Group + Warm Pool</li>
+        <li>Acciones programadas de escalado</li>
+      </ul>
+    </section>
+  </main>
+
+  <footer>Examen Final · Cloud Computing · Ingeniería de Sistemas · UFPSO</footer>
+
+  <script>
+    fetch('status.html', { cache: 'no-store' })
+      .then(r => r.text())
+      .then(html => {
+        const doc = new DOMParser().parseFromString(html, 'text/html');
+        const lista = doc.querySelector('ul');
+        document.getElementById('estado').innerHTML = lista ? lista.outerHTML : 'Sin datos';
+      })
+      .catch(() => { document.getElementById('estado').textContent = 'No se pudo leer status.html'; });
+  </script>
+</body>
+</html>
