@@ -6,8 +6,8 @@ Infraestructura como Código en AWS con **CloudFormation** y **GitHub Actions** 
 
 | Integrante | Código | Responsabilidad |
 |---|---|---|
-| Keiner (Integrante 1) | 0000000 | Stacks S3, IAM, Security + `deploy.yml` |
-| Santiago (Integrante 2) | 0000000 | Stacks EC2, ALB-ASG, Automation + `destroy.yml` |
+| Keiner (Integrante 1) | 0192197 | Stacks S3, IAM, Security + `deploy.yml` |
+| Santiago (Integrante 2) | 0192203 | Stacks EC2, ALB-ASG, Automation + `destroy.yml` |
 
 ## Estructura
 
