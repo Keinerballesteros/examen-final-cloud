@@ -1,0 +1,80 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >
+  Stack 1 - S3 Storage. Bucket privado que guarda la aplicacion web (app/)
+  y los logs del despliegue (logs/deploy/ y logs/debug/).
+
+Parameters:
+  Sufijo:
+    Type: String
+    Description: Nombre-Apellido del estudiante (ej. keiner-santiago). Se usa en nombres y exports.
+  SufijoLower:
+    Type: String
+    Description: El mismo sufijo en minusculas (los buckets solo aceptan minusculas).
+    AllowedPattern: '^[a-z0-9-]+$'
+
+Resources:
+  # ---------------------------------------------------------------
+  # Bucket S3 PRIVADO: bloquea todo acceso publico y cifra los objetos
+  # ---------------------------------------------------------------
+  AppBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Delete
+    Properties:
+      BucketName: !Sub 's3-${SufijoLower}-${AWS::AccountId}'
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerEnforced
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      Tags:
+        - Key: Name
+          Value: !Sub 'S3-${Sufijo}'
+        - Key: Proyecto
+          Value: ExamenFinal-CloudComputing
+
+  # Politica del bucket: rechaza cualquier conexion que no use HTTPS
+  AppBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref AppBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: DenegarSinHTTPS
+            Effect: Deny
+            Principal: '*'
+            Action: 's3:*'
+            Resource:
+              - !GetAtt AppBucket.Arn
+              - !Sub '${AppBucket.Arn}/*'
+            Condition:
+              Bool:
+                'aws:SecureTransport': 'false'
+
+Outputs:
+  BucketName:
+    Description: Nombre del bucket S3
+    Value: !Ref AppBucket
+    Export:
+      Name: !Sub '${Sufijo}-BucketName'
+  BucketArn:
+    Description: ARN del bucket S3
+    Value: !GetAtt AppBucket.Arn
+    Export:
+      Name: !Sub '${Sufijo}-BucketArn'
+  AppPrefix:
+    Description: Carpeta de la aplicacion (.zip)
+    Value: !Sub 's3://${AppBucket}/app/'
+  LogsDeployPrefix:
+    Description: Carpeta de logs de despliegue
+    Value: !Sub 's3://${AppBucket}/logs/deploy/'
+  LogsDebugPrefix:
+    Description: Carpeta de logs de depuracion
+    Value: !Sub 's3://${AppBucket}/logs/debug/'
