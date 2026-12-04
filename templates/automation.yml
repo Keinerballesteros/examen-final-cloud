@@ -1,0 +1,100 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >
+  Stack 6 - Automatizacion y Escalabilidad Programada. Dos acciones programadas
+  de incremento y dos de reduccion sobre el Auto Scaling Group.
+  La VERSION 2 del Launch Template la genera el paso "Deploy Automation Stack"
+  del workflow, actualizando el stack ALB-ASG con AppVersion=v2.
+
+Parameters:
+  Sufijo:
+    Type: String
+    Description: Nombre-Apellido del estudiante (ej. keiner-santiago)
+  ZonaHoraria:
+    Type: String
+    Default: America/Bogota
+  # Formato cron: minuto hora dia-mes mes dia-semana  (hora de Colombia)
+  # CAMBIEN estas horas a unos minutos despues de desplegar para ver
+  # las actividades del ASG durante el examen.
+  CronIncremento1:
+    Type: String
+    Default: '0 8 * * *'
+    Description: Incremento 1 (inicio de jornada)
+  CronIncremento2:
+    Type: String
+    Default: '0 12 * * *'
+    Description: Incremento 2 (hora pico)
+  CronReduccion1:
+    Type: String
+    Default: '0 18 * * *'
+    Description: Reduccion 1 (fin de jornada)
+  CronReduccion2:
+    Type: String
+    Default: '0 22 * * *'
+    Description: Reduccion 2 (noche)
+
+Resources:
+  # ------------------------- INCREMENTOS -------------------------
+  IncrementoInicioJornada:
+    Type: AWS::AutoScaling::ScheduledAction
+    Properties:
+      AutoScalingGroupName:
+        Fn::ImportValue: !Sub '${Sufijo}-ASGName'
+      Recurrence: !Ref CronIncremento1
+      TimeZone: !Ref ZonaHoraria
+      MinSize: 2
+      MaxSize: 4
+      DesiredCapacity: 3
+
+  IncrementoHoraPico:
+    Type: AWS::AutoScaling::ScheduledAction
+    Properties:
+      AutoScalingGroupName:
+        Fn::ImportValue: !Sub '${Sufijo}-ASGName'
+      Recurrence: !Ref CronIncremento2
+      TimeZone: !Ref ZonaHoraria
+      MinSize: 2
+      MaxSize: 4
+      DesiredCapacity: 4
+
+  # ------------------------- REDUCCIONES -------------------------
+  ReduccionFinJornada:
+    Type: AWS::AutoScaling::ScheduledAction
+    Properties:
+      AutoScalingGroupName:
+        Fn::ImportValue: !Sub '${Sufijo}-ASGName'
+      Recurrence: !Ref CronReduccion1
+      TimeZone: !Ref ZonaHoraria
+      MinSize: 2
+      MaxSize: 4
+      DesiredCapacity: 2
+
+  ReduccionNoche:
+    Type: AWS::AutoScaling::ScheduledAction
+    Properties:
+      AutoScalingGroupName:
+        Fn::ImportValue: !Sub '${Sufijo}-ASGName'
+      Recurrence: !Ref CronReduccion2
+      TimeZone: !Ref ZonaHoraria
+      MinSize: 1
+      MaxSize: 4
+      DesiredCapacity: 1
+
+Outputs:
+  AutoScalingGroupName:
+    Description: ASG controlado por las acciones programadas
+    Value: !Sub 'ASG-${Sufijo}'
+  IncrementoInicioJornada:
+    Description: Accion programada de incremento 1 (desired 3)
+    Value: !Ref IncrementoInicioJornada
+  IncrementoHoraPico:
+    Description: Accion programada de incremento 2 (desired 4)
+    Value: !Ref IncrementoHoraPico
+  ReduccionFinJornada:
+    Description: Accion programada de reduccion 1 (desired 2)
+    Value: !Ref ReduccionFinJornada
+  ReduccionNoche:
+    Description: Accion programada de reduccion 2 (desired 1)
+    Value: !Ref ReduccionNoche
+  Horario:
+    Description: Horario de las acciones (zona horaria)
+    Value: !Sub '${CronIncremento1} | ${CronIncremento2} | ${CronReduccion1} | ${CronReduccion2} (${ZonaHoraria})'
