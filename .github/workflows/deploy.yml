@@ -1,0 +1,148 @@
+name: Deploy Infraestructura AWS
+
+# Solo se despliega cuando hay cambios en main (merge de develop -> main)
+# o cuando se ejecuta a mano desde la pestana Actions (sobre main).
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: aws-infra
+  cancel-in-progress: false
+
+env:
+  AWS_REGION: us-east-1
+  # Sufijo de nombres de los recursos (Keiner y Santiago)
+  SUFIJO: keiner-santiago
+
+jobs:
+  deploy:
+    name: Deploy
+    # Candado extra: aunque alguien lo lance desde otra rama, no corre
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment: produccion
+
+    steps:
+      - name: Checkout del repositorio
+        uses: actions/checkout@v4
+
+      - name: Configurar credenciales de AWS
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Obtener VPC y subredes (2 zonas de disponibilidad)
+        run: |
+          VPC_ID=$(aws ec2 describe-vpcs --filters Name=isDefault,Values=true \
+            --query 'Vpcs[0].VpcId' --output text)
+          SUBNET_IDS=$(aws ec2 describe-subnets \
+            --filters Name=vpc-id,Values=$VPC_ID Name=availability-zone,Values=${AWS_REGION}a,${AWS_REGION}b \
+            --query 'Subnets[].SubnetId' --output text | tr '\t' ',')
+          SUBNET_1=$(echo "$SUBNET_IDS" | cut -d',' -f1)
+          echo "VPC_ID=$VPC_ID" >> $GITHUB_ENV
+          echo "SUBNET_IDS=$SUBNET_IDS" >> $GITHUB_ENV
+          echo "SUBNET_1=$SUBNET_1" >> $GITHUB_ENV
+          echo "SUFIJO_LOWER=${SUFIJO,,}" >> $GITHUB_ENV
+          echo "VPC: $VPC_ID | Subredes: $SUBNET_IDS"
+
+      # ------------------------------------------------------------
+      - name: Deploy S3 Stack
+        run: |
+          aws cloudformation deploy \
+            --stack-name "S3-$SUFIJO" \
+            --template-file templates/s3.yml \
+            --parameter-overrides Sufijo=$SUFIJO SufijoLower=$SUFIJO_LOWER \
+            --no-fail-on-empty-changeset
+
+      - name: Subir aplicacion a app/ y crear carpetas de logs
+        run: |
+          BUCKET=$(aws cloudformation describe-stacks --stack-name "S3-$SUFIJO" \
+            --query "Stacks[0].Outputs[?OutputKey=='BucketName'].OutputValue" --output text)
+          (cd app && zip -r ../app.zip .)
+          aws s3 cp app.zip "s3://$BUCKET/app/app.zip"
+          aws s3api put-object --bucket "$BUCKET" --key logs/deploy/
+          aws s3api put-object --bucket "$BUCKET" --key logs/debug/
+          aws s3 ls "s3://$BUCKET" --recursive
+
+      # ------------------------------------------------------------
+      - name: Deploy IAM Stack
+        run: |
+          aws cloudformation deploy \
+            --stack-name "IAM-$SUFIJO" \
+            --template-file templates/iam.yml \
+            --parameter-overrides Sufijo=$SUFIJO \
+            --capabilities CAPABILITY_NAMED_IAM \
+            --no-fail-on-empty-changeset
+
+      # ------------------------------------------------------------
+      - name: Deploy Security Stack
+        run: |
+          aws cloudformation deploy \
+            --stack-name "SecurityGroups-$SUFIJO" \
+            --template-file templates/security.yml \
+            --parameter-overrides Sufijo=$SUFIJO VpcId=$VPC_ID \
+            --no-fail-on-empty-changeset
+
+      # ------------------------------------------------------------
+      - name: Deploy EC2 Stack
+        run: |
+          aws cloudformation deploy \
+            --stack-name "EC2-$SUFIJO" \
+            --template-file templates/ec2.yml \
+            --parameter-overrides Sufijo=$SUFIJO SubnetId=$SUBNET_1 \
+            --no-fail-on-empty-changeset
+
+      # ------------------------------------------------------------
+      - name: Deploy ALB-ASG Stack
+        run: |
+          # La primera vez se crea con la version 1 de la app.
+          # Si el stack ya existe, se conserva la version que tenga.
+          if aws cloudformation describe-stacks --stack-name "ALB-ASG-$SUFIJO" >/dev/null 2>&1; then
+            VERSION_PARAM=""
+          else
+            VERSION_PARAM="AppVersion=v1"
+          fi
+          aws cloudformation deploy \
+            --stack-name "ALB-ASG-$SUFIJO" \
+            --template-file templates/alb-asg.yml \
+            --parameter-overrides Sufijo=$SUFIJO VpcId=$VPC_ID SubnetIds=$SUBNET_IDS $VERSION_PARAM \
+            --no-fail-on-empty-changeset
+
+      # ------------------------------------------------------------
+      - name: Deploy Automation Stack
+        run: |
+          echo "1) Launch Template version 2 (actualiza el stack ALB-ASG con AppVersion=v2)"
+          aws cloudformation deploy \
+            --stack-name "ALB-ASG-$SUFIJO" \
+            --template-file templates/alb-asg.yml \
+            --parameter-overrides Sufijo=$SUFIJO VpcId=$VPC_ID SubnetIds=$SUBNET_IDS AppVersion=v2 \
+            --no-fail-on-empty-changeset
+
+          echo "2) Acciones programadas (stack Automation)"
+          aws cloudformation deploy \
+            --stack-name "Automation-$SUFIJO" \
+            --template-file templates/automation.yml \
+            --parameter-overrides Sufijo=$SUFIJO \
+            --no-fail-on-empty-changeset
+
+          echo "3) Instance Refresh: reemplaza las instancias viejas por la version 2"
+          aws autoscaling start-instance-refresh \
+            --auto-scaling-group-name "ASG-$SUFIJO" \
+            --preferences '{"MinHealthyPercentage":50,"InstanceWarmup":120,"SkipMatching":true}' \
+            || echo "Ya hay un Instance Refresh en curso o no es necesario."
+
+      # ------------------------------------------------------------
+      - name: Mostrar Outputs de todos los stacks
+        run: |
+          for S in S3 IAM SecurityGroups EC2 ALB-ASG Automation; do
+            echo "================ $S-$SUFIJO ================"
+            aws cloudformation describe-stacks --stack-name "$S-$SUFIJO" \
+              --query "Stacks[0].Outputs" --output table
+          done
